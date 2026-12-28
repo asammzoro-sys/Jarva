@@ -15,6 +15,7 @@ button,input{font:inherit;border-radius:24px;border:1px solid var(--acc);padding
 #chat{flex:1;overflow:auto;padding:0 16px}
 #chat p{white-space:pre-wrap;background:var(--card);padding:10px 14px;border-radius:14px;margin:8px 40px 8px 0}
 #chat p.me{margin:8px 0 8px 40px;border-right:4px solid var(--acc)}
+textarea{display:block;width:100%;margin:8px 0;font:inherit;background:var(--bg);color:var(--fg)}
 #mic{align-self:center;width:88px;height:88px;border-radius:50%;margin:8px;border:6px double var(--acc);font-size:30px}
 #mic.on{background:var(--acc)}
 form{display:flex;gap:8px;padding:8px 16px 16px}
@@ -22,7 +23,7 @@ input{flex:1;min-width:0}
 </style>
 </head>
 <body>
-<header><h1>Jarvis</h1><button id="keyBtn">Kalit</button></header>
+<header><h1>Jarvis</h1><button id="inboxBtn">📩 Xabarlar</button><button id="keyBtn">Kalit</button></header>
 <div id="chat"></div>
 <button id="mic" aria-label="Gapirish">🎙</button>
 <form id="f"><input id="q" placeholder="Yozing yoki gapiring" autocomplete="off"><button>Yuborish</button></form>
@@ -30,6 +31,8 @@ input{flex:1;min-width:0}
 const MODEL = "gemini-3.1-flash-lite";
 const $ = id => document.getElementById(id);
 const history = [];
+try { history.push(...JSON.parse(localStorage.getItem("jhist") || "[]")); } catch (e) {}
+const save = () => { try { localStorage.setItem("jhist", JSON.stringify(history.slice(-20))); } catch (e) {} };
 let key = "", busy = false;
 try { key = localStorage.getItem("jkey") || ""; } catch (e) {}
 
@@ -53,9 +56,91 @@ function speak(text) {
   speechSynthesis.speak(u);
 }
 
+const API = "https://twilight-star-6286.asammzoro.workers.dev/api/";
+async function api(path, body) {
+  let k = "";
+  try { k = localStorage.getItem("akey") || ""; } catch (e) {}
+  if (!k) {
+    k = (prompt("APP_KEY ni kiriting") || "").trim();
+    if (!k) throw new Error("APP_KEY kiritilmadi");
+  }
+  const r = await fetch(API + path, {
+    method: body ? "POST" : "GET",
+    headers: { "x-key": k, "content-type": "application/json" },
+    body: body && JSON.stringify(body)
+  });
+  const d = await r.json();
+  try { r.status === 401 ? localStorage.removeItem("akey") : localStorage.setItem("akey", k); } catch (e) {}
+  if (!r.ok) throw new Error(d.error);
+  return d;
+}
+async function inbox() {
+  try {
+    const { items } = await api("inbox");
+    const head = items.length ? items.length + " ta xabar bor." : "Yangi xabar yoʻq.";
+    add(head);
+    speak(head + " " + items.map(m => m.name + ": " + m.text).join(". "));
+    for (const m of items) {
+      const card = add(m.name + ": " + m.text);
+      const box = document.createElement("textarea");
+      box.value = m.draft; box.rows = 3;
+      const btn = document.createElement("button");
+      btn.textContent = "Yuborish";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api("send", { chat: m.chat, text: box.value });
+          btn.textContent = "✅ Yuborildi";
+        } catch (e) { add("Xato: " + e.message); btn.disabled = false; }
+      };
+      const del = document.createElement("button");
+      del.textContent = "Oʻchirish";
+      del.onclick = async () => {
+        try { await api("delete", { chat: m.chat }); card.remove(); }
+        catch (e) { add("Xato: " + e.message); }
+      };
+      card.append(box, btn, del);
+    }
+  } catch (e) { add("Xato: " + e.message); }
+}
+$("inboxBtn").onclick = inbox;
+
+// Geminisiz ishlaydigan buyruqlar
+function command(t) {
+  const link = (label, href) => {
+    const a = document.createElement("a");
+    a.href = href; a.target = "_blank"; a.rel = "noopener"; a.textContent = label;
+    add("").append(a);
+  };
+  const now = new Date();
+  let m;
+  if (/soat (necha|nechi)/i.test(t)) { const s = "Soat " + now.toTimeString().slice(0, 5); add(s); speak(s); return true; }
+  if (/bugun.*(sana|nechanchi)/i.test(t)) { const s = "Bugun " + now.toLocaleDateString("ru-RU"); add(s); speak(s); return true; }
+  if ((m = t.match(/^youtube(?:da)?\s+(.+)/i))) { link("▶ YouTube: " + m[1], "https://www.youtube.com/results?search_query=" + encodeURIComponent(m[1])); return true; }
+  if ((m = t.match(/^google(?:da)?\s+(.+)/i))) { link("🔎 Google: " + m[1], "https://www.google.com/search?q=" + encodeURIComponent(m[1])); return true; }
+  if (/suhbatni tozala/i.test(t)) { history.length = 0; save(); $("chat").textContent = ""; add("Tozalandi."); return true; }
+  return false;
+}
+
+// Sahifa ochiq turganda yangi xabarlarni tekshirish
+let last = Date.now();
+setInterval(async () => {
+  try {
+    if (document.hidden || !localStorage.getItem("akey")) return;
+    const { items } = await api("inbox");
+    const fresh = items.filter(m => m.ts > last);
+    if (!fresh.length) return;
+    last = fresh[0].ts;
+    const s = "Yangi xabar: " + fresh.map(m => m.name).join(", ");
+    add(s + ". “📩 Xabarlar” ni bosing."); speak(s);
+  } catch (e) {}
+}, 180000);
+
 async function ask(text) {
   text = text.trim();
   if (!text || busy) return;
+  if (/xabar.*(bormi|oʻqi|o'qi|ko.rsat)/i.test(text)) return inbox();
+  if (command(text)) return;
   if (!key) { setKey(); if (!key) return; }
   busy = true;
   add(text, "me");
@@ -76,6 +161,7 @@ async function ask(text) {
     if (!answer) throw new Error("boʻsh javob keldi");
     out.textContent = answer;
     history.push(turn, { role: "model", parts: [{ text: answer }] });
+    save();
     speak(answer);
   } catch (e) {
     out.textContent = "Xato: " + e.message;
@@ -98,6 +184,7 @@ $("mic").onclick = () => {
   rec.start();
 };
 
+for (const t of history) add(t.parts[0].text, t.role === "user" ? "me" : "");
 add("Salom! Men Jarvisman. Avval yuqoridagi “Kalit” tugmasini bosing.");
 </script>
 </body>
