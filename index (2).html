@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#007c91">
+<style>
+:root{--bg:#f3f7f8;--fg:#102a33;--card:#fff;--acc:#007c91}
+@media(prefers-color-scheme:dark){:root{--bg:#071a21;--fg:#e4f6f8;--card:#10303a;--acc:#38d6e8;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+header{gap:6px;background:var(--bg);display:flex;justify-content:space-between;align-items:center;padding:12px 16px}
+h1{margin:0;font-size:22px}
+button,input{font:inherit;border-radius:24px;border:1px solid var(--acc);padding:10px 14px;background:var(--card);color:var(--fg)}
+#chat{flex:1;overflow:auto;padding:0 16px}
+#chat p{white-space:pre-wrap;background:var(--card);padding:10px 14px;border-radius:14px;margin:8px 40px 8px 0}
+#chat p.me{margin:8px 0 8px 40px;border-right:4px solid var(--acc)}
+textarea{display:block;width:100%;margin:8px 0;font:inherit;background:var(--bg);color:var(--fg)}
+#mic{align-self:center;width:88px;height:88px;border-radius:50%;margin:8px;border:6px double var(--acc);font-size:30px}
+#mic.on{background:var(--acc)}
+form{display:flex;gap:8px;padding:8px 16px 16px}
+input{flex:1;min-width:0}
+</style>
+</head>
+<body>
+<header><h1>Jarvis</h1><button id="inboxBtn">📩 Xabarlar</button><button id="bgBtn" aria-label="Fon rasmi">🖼</button><input id="bgFile" type="file" accept="image/*" hidden><button id="keyBtn">Kalit</button></header>
+<div id="chat"></div>
+<button id="mic" aria-label="Gapirish">🎙</button>
+<form id="f"><input id="q" placeholder="Yozing yoki gapiring" autocomplete="off"><button>Yuborish</button></form>
+<script>
+const MODEL = "gemini-3.1-flash-lite";
+const $ = id => document.getElementById(id);
+const history = [];
+try { history.push(...JSON.parse(localStorage.getItem("jhist") || "[]")); } catch (e) {}
+const save = () => { try { localStorage.setItem("jhist", JSON.stringify(history.slice(-20))); } catch (e) {} };
+let key = "", busy = false;
+try { key = localStorage.getItem("jkey") || ""; } catch (e) {}
+
+function add(text, cls) {
+  const p = document.createElement("p");
+  p.textContent = text; p.className = cls || "";
+  $("chat").append(p); p.scrollIntoView();
+  return p;
+}
+function setKey() {
+  const v = prompt("Gemini API kalitingizni kiriting");
+  if (v) { key = v.trim(); try { localStorage.setItem("jkey", key); } catch (e) {} add("Kalit saqlandi."); }
+}
+$("keyBtn").onclick = setKey;
+
+function speak(text) {
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "uz-UZ";
+  speechSynthesis.speak(u);
+}
+
+const API = "https://twilight-star-6286.asammzoro.workers.dev/api/";
+async function api(path, body) {
+  let k = "";
+  try { k = localStorage.getItem("akey") || ""; } catch (e) {}
+  if (!k) {
+    k = (prompt("APP_KEY ni kiriting") || "").trim();
+    if (!k) throw new Error("APP_KEY kiritilmadi");
+  }
+  const r = await fetch(API + path, {
+    method: body ? "POST" : "GET",
+    headers: { "x-key": k, "content-type": "application/json" },
+    body: body && JSON.stringify(body)
+  });
+  const d = await r.json();
+  try { r.status === 401 ? localStorage.removeItem("akey") : localStorage.setItem("akey", k); } catch (e) {}
+  if (!r.ok) throw new Error(d.error);
+  return d;
+}
+async function inbox() {
+  try {
+    const { items } = await api("inbox");
+    const head = items.length ? items.length + " ta xabar bor." : "Yangi xabar yoʻq.";
+    add(head);
+    speak(head + " " + items.map(m => m.name + ": " + m.text).join(". "));
+    for (const m of items) {
+      const card = add(m.name + ": " + m.text);
+      const box = document.createElement("textarea");
+      box.value = m.draft; box.rows = 3;
+      const btn = document.createElement("button");
+      btn.textContent = "Yuborish";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api("send", { chat: m.chat, text: box.value });
+          btn.textContent = "✅ Yuborildi";
+        } catch (e) { add("Xato: " + e.message); btn.disabled = false; }
+      };
+      const del = document.createElement("button");
+      del.textContent = "Oʻchirish";
+      del.onclick = async () => {
+        try { await api("delete", { chat: m.chat }); card.remove(); }
+        catch (e) { add("Xato: " + e.message); }
+      };
+      card.append(box, btn, del);
+    }
+  } catch (e) { add("Xato: " + e.message); }
+}
+$("inboxBtn").onclick = inbox;
+
+// Soʻnggi 24 soatda yozganlarga xabar (yuborishdan oldin tasdiq)
+async function compose(name, text) {
+  try {
+    const { items } = await api("contacts");
+    const q = name.toLowerCase();
+    const found = items.filter(c => (c.name || "").toLowerCase().startsWith(q));
+    if (!found.length) {
+      add("“" + name + "” topilmadi. Oxirgi 24 soatda yozganlar: " + (items.map(c => c.name).join(", ") || "yoʻq"));
+      return;
+    }
+    speak("Tekshirib, Yuborish tugmasini bosing.");
+    for (const c of found) {
+      const card = add("Kimga: " + c.name);
+      const box = document.createElement("textarea");
+      box.value = text; box.rows = 3;
+      const btn = document.createElement("button");
+      btn.textContent = "Yuborish";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api("send", { chat: c.chat, text: box.value });
+          btn.textContent = "✅ Yuborildi";
+        } catch (e) { add("Xato: " + e.message); btn.disabled = false; }
+      };
+      card.append(box, btn);
+      card.scrollIntoView();
+    }
+  } catch (e) { add("Xato: " + e.message); }
+}
+async function contacts() {
+  try {
+    const { items } = await api("contacts");
+    add(items.length ? "Yozganlar: " + items.map(c => c.name).join(", ") : "Oxirgi 24 soatda hech kim yozmagan.");
+  } catch (e) { add("Xato: " + e.message); }
+}
+
+// Bir nechta odamga: faqat oxirgi 24 soatda yozganlar, belgilanganlarga
+async function broadcast(text) {
+  try {
+    const { items } = await api("contacts");
+    if (!items.length) return add("Oxirgi 24 soatda hech kim yozmagan.");
+    const card = add("Kimlarga yuborilsin? ({ism} oʻrniga har kimning ismi qoʻyiladi)");
+    const rows = items.slice(0, 40).map(c => {
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      label.append(check, " " + c.name);
+      label.style.display = "block";
+      card.append(label);
+      return { c, check, label };
+    });
+    const all = document.createElement("button");
+    all.textContent = "Hammasini belgilash";
+    const box = document.createElement("textarea");
+    box.value = text; box.rows = 4;
+    const btn = document.createElement("button");
+    const count = () => { btn.textContent = rows.filter(r => r.check.checked).length + " kishiga yuborish"; };
+    all.onclick = () => { rows.forEach(r => r.check.checked = true); count(); };
+    card.onchange = count;
+    count();
+    btn.onclick = async () => {
+      const chosen = rows.filter(r => r.check.checked);
+      const msg = box.value.trim();
+      if (!chosen.length || !msg || !confirm(chosen.length + " kishiga yuborilsinmi?")) return;
+      btn.disabled = all.disabled = true;
+      let ok = 0;
+      for (const { c, check, label } of chosen) {
+        try {
+          await api("send", { chat: c.chat, text: msg.replaceAll("{ism}", c.name) });
+          ok++; label.append(" ✅");
+        } catch (e) { label.append(" ❌ " + e.message); }
+        check.checked = false;
+        await new Promise(done => setTimeout(done, 1200));
+      }
+      btn.textContent = ok + "/" + chosen.length + " yuborildi";
+      speak(btn.textContent);
+    };
+    card.append(all, box, btn);
+    card.scrollIntoView();
+  } catch (e) { add("Xato: " + e.message); }
+}
+
+// Telegram chatidagi xabarlarni oʻchirish (ikki tomondan, qaytarib boʻlmaydi)
+async function erase(name) {
+  try {
+    const { items } = await api("contacts");
+    const found = items.filter(c => (c.name || "").toLowerCase().startsWith(name.toLowerCase()));
+    if (!found.length) return add("“" + name + "” topilmadi.");
+    for (const c of found) {
+      const card = add(c.name + " bilan xabarlar ikkala tomondan oʻchadi.");
+      const btn = document.createElement("button");
+      btn.textContent = "Oʻchirish";
+      btn.onclick = async () => {
+        if (!confirm(c.name + " bilan xabarlar butunlay oʻchirilsinmi?")) return;
+        btn.disabled = true;
+        try {
+          const d = await api("erase", { chat: c.chat });
+          btn.textContent = d.count + " ta oʻchirildi";
+        } catch (e) { add("Xato: " + e.message); btn.disabled = false; }
+      };
+      card.append(btn);
+      card.scrollIntoView();
+    }
+  } catch (e) { add("Xato: " + e.message); }
+}
+
+// Eslatmalar (shu qurilmada saqlanadi)
+function notes(newNote) {
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem("jnotes") || "[]"); } catch (e) {}
+  if (newNote === null) list = [];
+  else if (newNote) list.push(newNote);
+  try { localStorage.setItem("jnotes", JSON.stringify(list)); } catch (e) {}
+  const out = newNote ? "Eslab qoldim." : list.length ? "Eslatmalar:\n• " + list.join("\n• ") : "Eslatma yoʻq.";
+  add(out); speak(out);
+}
+
+// Geminisiz ishlaydigan buyruqlar
+function command(t) {
+  const link = (label, href) => {
+    const a = document.createElement("a");
+    a.href = href; a.target = "_blank"; a.rel = "noopener"; a.textContent = label;
+    add("").append(a);
+  };
+  const now = new Date();
+  let m;
+  if ((m = t.match(/^(.+?)\s+bilan\s+(?:yozishma|chat|xabar)\S*\s+o.?chir/i))) { add(t, "me"); erase(m[1].trim()); return true; }
+  if ((m = t.match(/^(?:hammaga|.*yozgan(?:lar|\s+odamlar)ga)\s+(.+?)(?:\s+deb\s+(?:yoz|yubor)\S*)?$/i))) { add(t, "me"); broadcast(m[1].trim()); return true; }
+  if ((m = t.match(/^eslab qol[:,]?\s+(.+)/i))) { notes(m[1]); return true; }
+  if (/^eslatmalar(ni)? (tozala|o.chir)/i.test(t)) { notes(null); return true; }
+  if (/^eslatmalar/i.test(t)) { notes(); return true; }
+  if ((m = t.match(/^(.+?)\s*(?:ga|ka|qa)\s+(.+?)\s+deb\s+(?:yoz|yubor)\S*$/i))) { add(t, "me"); compose(m[1].trim(), m[2].trim()); return true; }
+  if (/kimlar yozdi|kontaktlar/i.test(t)) { contacts(); return true; }
+  if (/soat (necha|nechi)/i.test(t)) { const s = "Soat " + now.toTimeString().slice(0, 5); add(s); speak(s); return true; }
+  if (/bugun.*(sana|nechanchi)/i.test(t)) { const s = "Bugun " + now.toLocaleDateString("ru-RU"); add(s); speak(s); return true; }
+  if ((m = t.match(/^youtube(?:da)?\s+(.+)/i))) { link("▶ YouTube: " + m[1], "https://www.youtube.com/results?search_query=" + encodeURIComponent(m[1])); return true; }
+  if ((m = t.match(/^google(?:da)?\s+(.+)/i))) { link("🔎 Google: " + m[1], "https://www.google.com/search?q=" + encodeURIComponent(m[1])); return true; }
+  if (/suhbatni tozala/i.test(t)) { history.length = 0; save(); $("chat").textContent = ""; add("Tozalandi."); return true; }
+  return false;
+}
+
+// Sahifa ochiq turganda yangi xabarlarni tekshirish
+let last = Date.now();
+setInterval(async () => {
+  try {
+    if (document.hidden || !localStorage.getItem("akey")) return;
+    const { items } = await api("inbox");
+    const fresh = items.filter(m => m.ts > last);
+    if (!fresh.length) return;
+    last = fresh[0].ts;
+    const s = "Yangi xabar: " + fresh.map(m => m.name).join(", ");
+    add(s + ". “📩 Xabarlar” ni bosing."); speak(s);
+  } catch (e) {}
+}, 180000);
+
+async function ask(text) {
+  text = text.trim();
+  if (!text || busy) return;
+  if (/xabar.*(bormi|oʻqi|o'qi|ko.rsat)/i.test(text)) return inbox();
+  if (command(text)) return;
+  if (!key) { setKey(); if (!key) return; }
+  busy = true;
+  add(text, "me");
+  const out = add("Oʻylayapman…");
+  const turn = { role: "user", parts: [{ text }] };
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: "Sening isming Jarvis. Oʻzbek tilida (lotin yozuvida) qisqa va aniq javob ber." }] },
+        contents: [...history.slice(-10), turn]
+      })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(r.status + ": " + (d.error?.message || "nomaʼlum xato"));
+    const answer = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("");
+    if (!answer) throw new Error("boʻsh javob keldi");
+    out.textContent = answer;
+    history.push(turn, { role: "model", parts: [{ text: answer }] });
+    save();
+    speak(answer);
+  } catch (e) {
+    out.textContent = "Xato: " + e.message;
+  }
+  busy = false;
+  out.scrollIntoView();
+}
+
+$("f").onsubmit = e => { e.preventDefault(); if (busy) return; ask($("q").value); $("q").value = ""; };
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+$("mic").onclick = () => {
+  if (!SR) return add("Bu brauzerda ovozni tanish yoʻq. Chrome'da oching.");
+  const rec = new SR();
+  rec.lang = "uz-UZ";
+  rec.onresult = e => ask(e.results[0][0].transcript);
+  rec.onerror = e => add("Mikrofon xatosi: " + e.error);
+  rec.onend = () => $("mic").classList.remove("on");
+  $("mic").classList.add("on");
+  rec.start();
+};
+
+for (const t of history) add(t.parts[0].text, t.role === "user" ? "me" : "");
+// Fon rasmi: galereyadan tanlanadi, shu qurilmada saqlanadi
+function setBg(url) {
+  document.body.style.background = url ? `linear-gradient(#0004,#0004), url(${url}) center/cover` : "";
+}
+try { setBg(localStorage.getItem("jbg")); } catch (e) {}
+$("bgBtn").onclick = () => {
+  let has = false;
+  try { has = !!localStorage.getItem("jbg"); } catch (e) {}
+  if (has && confirm("Fonni olib tashlaymi? (Bekor = yangi rasm tanlash)")) {
+    localStorage.removeItem("jbg"); setBg("");
+  } else $("bgFile").click();
+};
+$("bgFile").onchange = async () => {
+  const f = $("bgFile").files[0];
+  if (!f) return;
+  try {
+    const img = await createImageBitmap(f);
+    const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = img.width * k; c.height = img.height * k;
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    const url = c.toDataURL("image/jpeg", 0.8);
+    setBg(url);
+    localStorage.setItem("jbg", url);
+  } catch (e) { add("Rasmni saqlab boʻlmadi."); }
+  $("bgFile").value = "";
+};
+
+add("Salom! Men Jarvisman. Avval yuqoridagi “Kalit” tugmasini bosing.");
+</script>
+</body>
+</html>
